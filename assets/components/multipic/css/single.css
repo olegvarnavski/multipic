@@ -1,0 +1,14 @@
+@import url("controls.css?v=041");
+.mp-single {width:100%;max-width:550px;font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;color:var(--jrm-ink, #20232c)}
+.mp-single .mps-row > :is(button,input[type=text]) {margin:0!important}
+.mp-single .mps-row {display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.mp-single .mps-row input[type=text] {flex:1 1 98px;width:0;max-width:400px;text-overflow:ellipsis}
+.mp-single .mps-row button {width:40px;height:40px}
+.mp-single .mps-row .mps-clear {margin-left:2px!important}
+.mp-single [role=status]:not(:empty),.mp-single .mps-preview:not(:empty) {margin-top:10px}
+.mp-single .mps-preview button {margin:0!important}
+.mp-single .mps-preview {display:flex;flex-wrap:wrap;align-items:center;gap:12px;font-size:13px;color:var(--jrm-sub, #515868);overflow-wrap:anywhere}
+.mp-single .mps-preview button,.mp-single .mps-video {width:auto;max-width:min(100%,300px);height:auto;overflow:hidden;border:1px solid var(--jrm-line, #d7dce8);box-sizing:border-box;background:var(--jrm-page, #eff1f9);cursor:zoom-in}
+.mp-single .mps-preview img {display:block;max-width:100%;height:auto;max-height:78px;object-fit:contain}
+.mp-single .mps-video {display:grid;place-items:center;width:calc(80px * 16 / 9);aspect-ratio:16/9;background:#222936;color:#fff;border:0;border-radius:var(--jrm-radius-control, 10px);cursor:default;--icon:url(../icons/play.svg)}
+.mp-single .mps-row input[type=text].mps-drag{background:var(--jrm-blue-soft, #e7eeff)!important;border-color:var(--jrm-blue, #305fcd)!important}

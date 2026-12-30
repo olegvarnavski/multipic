@@ -74,6 +74,11 @@ const tick=()=>new Promise(r=>setImmediate(r));
  assert.equal(JSON.parse(document.getElementById('tvnested').value).items.length,3);
  document.querySelector('#editor .mp-pic img').click();
  const preview=document.querySelector('dialog.mp-preview');assert.ok(preview);
+ const firstPhoto=preview.querySelector("img").src;
+ preview.querySelector(".mp-prev").click();
+ assert.notEqual(preview.querySelector("img").src,firstPhoto);
+ preview.querySelector(".mp-next").click();
+ assert.equal(preview.querySelector("img").src,firstPhoto);
  const close=preview.querySelector('.mp-preview-close');assert.equal(close.textContent,'×');assert.equal(close.getAttribute('aria-label'),'Закрыть просмотр');close.click();assert.equal(document.querySelector('dialog.mp-preview'),null);
  // New private thumbnail mode: authenticated POST, bounded concurrency and blob reuse.
  const formNode=document.getElementById('modx-resource-form');const hidden=nativeCreate('input');hidden.id='tvprivate';hidden.name='tvprivate';hidden.type='hidden';formNode.append(hidden);

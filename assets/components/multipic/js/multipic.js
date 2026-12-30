@@ -34,10 +34,26 @@
             }finally{canvas.width=1;canvas.height=1;}
         }finally{env.URL.revokeObjectURL(url);}
     }
+    async function prepareUpload(file,cfg) {
+        if(file.size>cfg.maxBytes)throw Error('Превышен лимит MODX — '+cfg.maxBytes+' байт');
+        const ext=file.name.split('.').pop().toLowerCase();
+        if(cfg.extensions&&!cfg.extensions.includes(ext))throw Error('Тип файла не разрешён для этого поля');
+        const mime={jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',webp:'image/webp'}[ext];
+        if(cfg.edge>0 && mime && file.type===mime) {
+            // Animated formats must reach the server intact.
+            const header=ext==='png'||ext==='webp' ? await file.slice(0,65536).text() : '';
+            if(!header.includes('acTL')&&!header.includes('ANIM')) {
+                try { file=await prepareImage(file,cfg.edge,cfg.quality); }
+                catch (_) { /* GD handles unsupported browser codecs. */ }
+            }
+        }
+        if(file.size>cfg.uploadBytes)throw Error('Размер файла превышает лимит загрузки сервера');
+        return file;
+    }
     if (typeof module !== 'undefined') module.exports={natural,select,fitImage,prepareImage,limitsText};
     if (!root.document || root.MultiPic) return;
     const instances=new Set();
-    const icons={eye:'Показано',hidden:'Скрыто',edit:'✎',remove:'×',drag:'⠿'};
+
     const tokens=new Set();
     function pendingWithin(container){return [...instances].some(x=>document.contains(x.node)&&(!container||container.contains(x.node))&&(x.running||x.queue.length));}
     function waitMessage(){if(root.Ext&&Ext.Msg)Ext.Msg.alert('MultiPic','Дождитесь завершения загрузки изображений.');else alert('Дождитесь завершения загрузки изображений.');}
@@ -66,8 +82,20 @@
     }
     const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;};
     function button(label, callback, cls='') {const b=el('button',cls,label);b.type='button';b.addEventListener('click',callback);return b;}
+    function iconButton(label,cls,callback) {
+        const b=button('',callback,cls);
+        b.title=label;
+        b.setAttribute('aria-label',label);
+        return b;
+    }
+    function visibility(visible,callback) {
+        const b=iconButton(visible?'Скрыть':'Показать','mp-eye',callback);
+        b.innerHTML='<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>'+(visible?'<path d="m3 3 18 18"/>':'')+'</svg>';
+        return b;
+    }
     class Editor {
         constructor(node,cfg) {
+            node.classList.toggle('mp-contain',cfg.thumbFit==='contain');
             this.node=node;this.cfg=cfg;this.items=cfg.data.items;this.selected=new Set();this.queue=[];this.running=0;this.editing=null;this.thumbs=new Map();this.thumbQueue=[];this.thumbRunning=0;this.disposed=false;
             this.field=node.previousElementSibling;
             if (!this.field || this.field.name!==cfg.field) this.field=document.getElementById(cfg.field);
@@ -137,6 +165,11 @@
         }
         async run(item) {
             try {
+                if(item._file && !item._prepared) {
+                    const result=await prepareUpload(item._file,this.cfg);
+                    if(!this.items.includes(item))return;
+                    if(result!==item._file)item._prepared=result;
+                }
                 let uploaded;
                 try{uploaded=await this.request(item._prepared?'upload':(item._path?'import':'upload'),item._prepared?{file:item._prepared}:(item._path?{path:item._path}:{file:item._file}));}
                 catch(error){
@@ -149,7 +182,7 @@
                         const blob=await response.blob();original=new root.File([blob],item.name,{type:blob.type});
                     }
                     if(!original)throw error;
-                    const prepared=await prepareImage(original,this.cfg.edge,this.cfg.quality||95);
+                    const prepared=await prepareUpload(original,this.cfg);
                     if(prepared===original)throw error;
                     if(!this.items.includes(item))return;
                     item._prepared=prepared;
@@ -166,7 +199,7 @@
         importFile() {
             if(!root.MODx||!MODx.load){this.notice='Файловый менеджер MODX недоступен';this.render();return;}
             if(this.browser && this.browser.win && !this.browser.win.isDestroyed){this.browser.show();return;}
-            const browser=MODx.load({xtype:'modx-browser',source:this.cfg.source,allowedFileTypes:'jpg,jpeg,png,webp',multiple:true,
+            const browser=MODx.load({xtype:'modx-browser',source:this.cfg.source,allowedFileTypes:(this.cfg.extensions||['jpg','jpeg','png','webp']).join(','),multiple:true,
                 listeners:{select:{fn:data=>{
                     const view=browser.win&&browser.win.view;
                     const records=view&&view.getSelectedRecords?view.getSelectedRecords():[];
@@ -187,24 +220,32 @@
         render() {
             this.node.replaceChildren();
             const toolbar=el('div','mp-toolbar');
-            const input=el('input');input.type='file';input.multiple=true;input.accept='image/jpeg,image/png,image/webp';input.hidden=true;
+            const input=el('input');input.type='file';input.multiple=true;input.accept=this.cfg.extensions?this.cfg.extensions.map(x=>'.'+x).join(','):'image/jpeg,image/png,image/webp';input.hidden=true;
             input.addEventListener('change',()=>{this.addFiles([...input.files]);input.value='';});
-            toolbar.append(button('Загрузить изображения',()=>input.click()),button('Выбрать на сервере',()=>this.importFile()),el('span','mp-count',this.items.filter(x=>!x._error).length+' / '+this.cfg.max),input);
-            this.node.append(toolbar,el('div','mp-drop','Перетащите изображения сюда'));
+            const uploads=el('div','mp-uploads');uploads.append(iconButton('Загрузить с компьютера','mps-upload',()=>input.click()),
+                iconButton('Выбрать на сервере','mps-folder',()=>this.importFile()));
+            toolbar.append(uploads,el('span','mp-drop','Перетащи изображения сюда'),el('span','mp-count',this.items.filter(x=>!x._error).length+' / '+this.cfg.max),input);
+            const help=el('details','mp-help');
+            const summary=el('summary','','i');
+            summary.setAttribute('aria-label','Как работать с галереей');
+            help.append(summary);
+            help.addEventListener('mouseenter',()=>{if(matchMedia('(hover:hover)').matches)help.open=true;});
+            help.addEventListener('mouseleave',()=>{if(matchMedia('(hover:hover)').matches)help.open=false;});
+            help.addEventListener('keydown',e=>{if(e.key==='Escape')help.open=false;});
+            toolbar.append(help);
+            this.node.append(toolbar);
             const grid=el('div','mp-grid');this.node.append(grid);
-            const cover=this.items.find(x=>x.active&&!x._pending&&!x._error);
             this.items.forEach((item,index)=>{
                 const card=el('div','mp-card'+(!item.active?' mp-hidden':'')+(this.selected.has(item.id)?' mp-selected':''));card.dataset.id=item.id;
                 const pic=el('div','mp-pic');
                 if(!item._missing&&(item.thumb||item.url)){const image=el('img');if(this.cfg.privateThumbs&&item.file)this.thumbnail(image,item);else image.src=item._missingThumb?item.url:(item.thumb||item.url);image.alt=item.alt||'';image.loading='lazy';image.addEventListener('click',()=>this.preview(item));pic.append(image);}
                 const check=el('input','mp-check');check.type='checkbox';check.checked=this.selected.has(item.id);check.setAttribute('aria-label','Выбрать изображение '+(index+1));check.addEventListener('change',()=>{check.checked?this.selected.add(item.id):this.selected.delete(item.id);this.render();});pic.append(check);
-                const eye=button(item.active?icons.eye:icons.hidden,()=>{item.active=!item.active;this.save();this.render();},'mp-eye');eye.innerHTML='<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>'+(item.active?'':'<path d="m3 3 18 18"/>')+'</svg>';eye.title=item.active?'Скрыть':'Показать';eye.setAttribute('aria-label',eye.title);pic.append(eye);
-                if(item===cover)pic.append(el('span','mp-cover','Обложка'));
+                pic.append(visibility(item.active,()=>{item.active=!item.active;this.save();this.render();}));
                 if(item._missing)pic.append(el('div','mp-error',item._missing));
                 if(item._pending)pic.append(el('span','mp-state','Загрузка…'));
                 if(item._error){const error=el('div','mp-error',item._error);error.append(button('Повторить',()=>{if(this.running>=2)return;if(this.items.filter(x=>!x._error).length>=this.cfg.max){this.notice='Достигнут лимит изображений';this.render();return;}item._error=null;item._pending=true;this.running++;this.render();this.run(item);}));pic.append(error);}
-                const footer=el('div','mp-footer');footer.append(el('span','',String(index+1).padStart(2,'0')));
-                const drag=button(icons.drag,()=>{},'mp-drag');drag.title='Перетащить; стрелки влево/вправо меняют порядок';drag.setAttribute('aria-label',drag.title);drag.draggable=true;
+                const footer=el('div','mp-footer');
+                const drag=iconButton('Переместить','mp-drag',()=>{});drag.title='Перетащить; стрелки влево/вправо меняют порядок';drag.setAttribute('aria-label',drag.title);drag.draggable=true;
                 drag.addEventListener('keydown',e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();const target=this.items[index+(e.key==='ArrowLeft'?-1:1)];if(target)this.move(item.id,target.id);}});
                 drag.addEventListener('dragend',()=>{if(this.dropMarker)this.dropMarker.remove();});
                 drag.addEventListener('dragstart',e=>{e.dataTransfer.setData('text/multipic',item.id);e.dataTransfer.effectAllowed='move';});
@@ -214,23 +255,73 @@
                 drag.addEventListener('pointercancel',()=>{this.touchId=null;});
                 card.addEventListener('dragover',e=>{if(e.dataTransfer.types.includes('text/multipic')){e.preventDefault();if(!this.dropMarker){this.dropMarker=el('div','mp-insert');this.dropMarker.addEventListener('dragover',e=>e.preventDefault());this.dropMarker.addEventListener('drop',e=>{e.preventDefault();this.moveBefore(e.dataTransfer.getData('text/multipic'),this.dropMarker.dataset.before);});}const after=e.clientX>card.getBoundingClientRect().left+card.getBoundingClientRect().width/2;this.dropMarker.dataset.before=after?(this.items[index+1]?.id||''):item.id;grid.insertBefore(this.dropMarker,after?card.nextSibling:card);}});
                 card.addEventListener('drop',e=>{const from=e.dataTransfer.getData('text/multipic');if(from){e.preventDefault();this.moveBefore(from,item.id);}});
-                const edit=button(icons.edit,()=>{this.editing=this.editing===item.id?null:item.id;this.render();});edit.title='Название и ALT';edit.setAttribute('aria-label',edit.title);
-                const del=button(icons.remove,()=>this.remove(new Set([item.id])));del.title='Удалить';del.setAttribute('aria-label',del.title);
+                const edit=iconButton('Название и ALT','mp-edit',()=>{this.editing=this.editing===item.id?null:item.id;this.render();});edit.title='Название и ALT';edit.setAttribute('aria-label',edit.title);
+                const del=iconButton('Удалить','mps-clear',()=>this.remove(new Set([item.id])));del.title='Удалить';del.setAttribute('aria-label',del.title);
                 footer.append(drag,edit,del);card.append(pic,footer);grid.append(card);
             });
             const current=this.items.find(x=>x.id===this.editing);
-            if(current){const panel=el('div','mp-meta');for(const [key,label]of [['title','Название'],['alt','ALT']]){const wrap=el('label','',label);const field=el('input');field.type='text';field.value=current[key]||'';field.placeholder='Необязательно';field.maxLength=1000;field.addEventListener('input',()=>{current[key]=field.value;this.save();});wrap.append(field);panel.append(wrap);}panel.append(button('Закрыть',()=>{this.editing=null;this.render();}));this.node.append(panel);}
-            if(this.selected.size){const bulk=el('div','mp-bulk');bulk.append(el('span','','Выбрано: '+this.selected.size));for(const [label,active]of [['Показать',true],['Скрыть',false]])bulk.append(button(label,()=>{this.items.filter(x=>this.selected.has(x.id)).forEach(x=>x.active=active);this.save();this.render();}));bulk.append(button('Удалить',()=>this.remove(this.selected)));this.node.append(bulk);}
+            if(current){const panel=el('div','mp-meta');for(const [key,label]of [['title','Название'],['alt','ALT']]){const wrap=el('label','',label);const field=el('input');field.type='text';field.value=current[key]||'';field.placeholder='Необязательно';field.maxLength=1000;field.addEventListener('input',()=>{current[key]=field.value;this.save();});wrap.append(field);panel.append(wrap);}panel.append(iconButton('Закрыть','mp-close',()=>{this.editing=null;this.render();}));this.node.append(panel);}
+            if(this.selected.size){const bulk=el('div','mp-bulk');bulk.append(el('span','','Выбрано: '+this.selected.size));for(const active of [true,false])bulk.append(visibility(!active,()=>{this.items.filter(x=>this.selected.has(x.id)).forEach(x=>x.active=active);this.save();this.render();}));bulk.append(iconButton('Удалить','mps-clear',()=>this.remove(this.selected)));this.node.append(bulk);}
             if(this.sessionError)this.node.append(el('div','mp-notice',this.sessionError));
             if(this.notice)this.node.append(el('div','mp-notice',this.notice));
-            this.node.append(el('div','mp-help','Перетащите миниатюры для сортировки. На сервере: Ctrl/⌘ или Shift для выбора нескольких файлов. Изменения сохраняются вместе с ресурсом.'));
-            const limits=limitsText(this.cfg);if(limits)this.node.append(el('div','mp-help mp-limits',limits));
+            help.append(el('div','mp-tip','Меняй порядок стрелками на клавиатуре или перетаскивай за значок со стрелками. На сервере: Ctrl/⌘ или Shift для выбора нескольких файлов. Изменения сохраняются вместе с ресурсом.'));
+            const limits=limitsText(this.cfg);if(limits)help.lastElementChild.append(el('div','mp-limits',limits));
         }
         moveBefore(from,to){if(this.dropMarker)this.dropMarker.remove();if(from===to)return;const a=this.items.findIndex(x=>x.id===from);let b=to?this.items.findIndex(x=>x.id===to):this.items.length;if(a<0||b<0)return;const [item]=this.items.splice(a,1);if(a<b)b--;this.items.splice(b,0,item);this.save();this.render();}
         move(from,to){if(from===to)return;const a=this.items.findIndex(x=>x.id===from),b=this.items.findIndex(x=>x.id===to);if(a<0||b<0)return;const [item]=this.items.splice(a,1);this.items.splice(b,0,item);this.save();this.render();}
-        preview(item){const dialog=el('dialog','mp-preview');dialog.setAttribute('aria-label','Просмотр изображения');const image=el('img');image.src=item.url;image.alt=item.alt||'';const close=button('×',()=>dialog.close(),'mp-preview-close');close.title='Закрыть';close.setAttribute('aria-label','Закрыть просмотр');dialog.append(close,image);dialog.addEventListener('close',()=>dialog.remove());document.body.append(dialog);dialog.showModal();}
+        preview(item) {
+            const photos=this.items.filter(x=>!x._missing && (x.url || x.thumb));
+            let index=photos.indexOf(item);
+            if(index<0)return;
+            const dialog=el('dialog','mp-preview');
+            dialog.setAttribute('aria-label','Просмотр изображения');
+            const image=el('img');
+            const close=button('×',()=>dialog.close(),'mp-preview-close');
+            close.title='Закрыть';
+            close.setAttribute('aria-label','Закрыть просмотр');
+            dialog.append(close,image);
+            const counter=el('span','mp-position');
+            counter.setAttribute('aria-live','polite');
+            function show(step) {
+                index=(index+step+photos.length)%photos.length;
+                const current=photos[index];
+                image.alt=current.alt || current.title || 'Фото '+(index+1);
+                image.src=current.url || current.thumb;
+                counter.textContent=(index+1)+' / '+photos.length;
+            }
+            if(photos.length>1){
+                const nav=el('div','mp-preview-nav');
+                nav.append(iconButton('Предыдущее фото','mp-prev',()=>show(-1)),counter,
+                    iconButton('Следующее фото','mp-next',()=>show(1)));
+                dialog.append(nav);
+                dialog.addEventListener('keydown',e=>{
+                    if(e.altKey || e.ctrlKey || e.metaKey)return;
+                    if(e.key!=='ArrowLeft' && e.key!=='ArrowRight')return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    show(e.key==='ArrowLeft'?-1:1);
+                });
+                let start;
+                image.addEventListener('touchstart',e=>{
+                    start=e.touches.length===1?e.touches[0]:null;
+                },{passive:true});
+                image.addEventListener('touchcancel',()=>{start=null;});
+                image.addEventListener('touchend',e=>{
+                    if(!start)return;
+                    const dx=e.changedTouches[0].clientX-start.clientX;
+                    const dy=e.changedTouches[0].clientY-start.clientY;
+                    start=null;
+                    if(Math.abs(dx)>=40 && Math.abs(dx)>Math.abs(dy))show(dx<0?1:-1);
+                });
+            }
+            show(0);
+            dialog.onclick=e=>{if(e.target===dialog)dialog.close();};
+            dialog.addEventListener('close',()=>dialog.remove());
+            document.body.append(dialog);
+            dialog.showModal();
+        }
     }
-    root.MultiPic={mountAll(){installFormHooks();document.querySelectorAll('[data-multipic-config]').forEach(node=>{if(node.dataset.mounted)return;node.dataset.mounted='1';try{new Editor(node,JSON.parse(node.dataset.multipicConfig));}catch(e){node.textContent='MultiPic: '+e.message;}});}};
+    root.MultiPic={prepareUpload,mountAll(){installFormHooks();document.querySelectorAll('[data-multipic-config]').forEach(node=>{if(node.dataset.mounted)return;node.dataset.mounted='1';try{new Editor(node,JSON.parse(node.dataset.multipicConfig));}catch(e){node.textContent='MultiPic: '+e.message;}});}};
     document.addEventListener('DOMContentLoaded',()=>root.MultiPic.mountAll());
     new MutationObserver(()=>root.MultiPic.mountAll()).observe(document.documentElement,{childList:true,subtree:true});
     // Capture save clicks, including Ext buttons, before the form can be submitted.

@@ -20,10 +20,25 @@ try {
     } elseif (!$modx->hasPermission('new_document')) { throw new RuntimeException('Нет права создания ресурса'); }
     $tv=$modx->getObject(\MultiPic\Compat::name($modx,'modTemplateVar'),$cap['tv']);
     if (!$tv || !$tv->checkPolicy('view')) { throw new RuntimeException('Нет доступа к TV'); }
-    $cfg=$service->config($tv,$cap['context']);
+    $cfg=$service->config($tv,$cap['context'],$res ?? null);
     $service->touchEditor($token);
     $action=$_POST['action'] ?? '';
-    if ($action === 'heartbeat') {
+    $single=$tv->get('type')==='multipicsingle';
+    if (!$single && $tv->get('type')!=='multipic') throw new RuntimeException('Тип TV изменился. Обнови страницу.');
+    if ($single) {
+        require_once MODX_CORE_PATH.'components/multipic/model/SingleFile.php';
+        $files=new \MultiPic\SingleFile($service,$cfg,$modx->getOption('table_prefix'));
+        if (!$tv->checkResourceGroupAccess()) throw new RuntimeException('Нет доступа к TV');
+        if (!$modx->hasPermission('file_upload')) throw new RuntimeException('Нет права загрузки файлов');
+    }
+    if ($single && $action==='remote') {
+        require_once MODX_CORE_PATH.'components/multipic/model/RemoteFile.php';
+        $result=\MultiPic\RemoteFile::download(trim((string)($_POST['url'] ?? '')),$cfg['max_bytes'],[$files,'save']);
+    } elseif ($single && $action==='select') {
+        $result=$files->select((string)($_POST['path'] ?? ''));
+    } elseif ($single && $action!=='upload') {
+        throw new RuntimeException('Неизвестная команда');
+    } elseif ($action === 'heartbeat') {
         $service->query('UPDATE '.$modx->getOption('table_prefix').'multipic_leases SET touched=? WHERE token=?',[time(),$token]);
         $result=['files'=>[]];
         $ids=json_decode((string)($_POST['files'] ?? '[]'),true);
@@ -41,7 +56,7 @@ try {
             $file=$_FILES['file'] ?? null;
             if($file && in_array($file['error'],[UPLOAD_ERR_INI_SIZE,UPLOAD_ERR_FORM_SIZE],true))throw new RuntimeException('Превышен размер загрузки PHP',1003);
             if (!$file || $file['error'] !== UPLOAD_ERR_OK || !is_uploaded_file($file['tmp_name'])) { throw new RuntimeException('Файл не получен. Проверьте ограничения PHP.'); }
-            $result=$service->upload($file['tmp_name'],$file['name'],$cfg,$token,$fallback,(int)$cap['resource']);
+            $result=$single ? $files->save($file['tmp_name'],$file['name']) : $service->upload($file['tmp_name'],$file['name'],$cfg,$token,$fallback,(int)$cap['resource']);
         } else {
             $relative=(string)($_POST['path'] ?? '');
             $path=realpath($cfg['base'].ltrim($relative,'/'));

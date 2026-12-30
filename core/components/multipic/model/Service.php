@@ -5,6 +5,7 @@ require_once __DIR__ . '/Compat.php';
 require_once __DIR__ . '/Paths.php';
 require_once __DIR__ . '/ImageMemory.php';
 require_once __DIR__ . '/Storage.php';
+require_once __DIR__ . '/SingleFile.php';
 final class Service
 {
     private $modx;
@@ -47,6 +48,9 @@ final class Service
     }
     public function install(): void
     {
+        $this->query("CREATE TABLE IF NOT EXISTS {$this->prefix}single (
+            digest CHAR(64) CHARACTER SET ascii PRIMARY KEY, filename VARCHAR(64) CHARACTER SET ascii NOT NULL
+        ) ENGINE=InnoDB");
         $this->query("CREATE TABLE IF NOT EXISTS {$this->prefix}files (
             id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, bucket CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, original_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
             profile CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, path TEXT NOT NULL, thumb TEXT NOT NULL, url TEXT NOT NULL,
@@ -141,6 +145,8 @@ final class Service
     }
     public function import(string $input,array $cfg,string $token,string $fallback,int $resource=0): array
     {
+        if (!is_file($input) || filesize($input)>$cfg['max_bytes']) throw new \RuntimeException('Превышен размер файла',1003);
+        self::checkPhotoType(strtolower(pathinfo($input,PATHINFO_EXTENSION)),$cfg);
         $existing=$this->locked(function() use ($input,$cfg,$token){
             $known=$this->query("SELECT * FROM {$this->prefix}files WHERE path=? LIMIT 1",[$input])->fetch(\PDO::FETCH_ASSOC);
             if($known){Paths::master($known,[$cfg['base']]);if(!is_file($input))throw new \RuntimeException('Файл отсутствует');$this->lease($token,$known['id'],true);return $this->item($known);}
@@ -208,12 +214,12 @@ final class Service
     {
         return ['id' => bin2hex(random_bytes(16)), 'file' => $file['id'], 'url' => $file['url'], 'thumb' => $file['thumb_url'], 'width' => (int)$file['width'], 'height' => (int)$file['height'], 'title' => '', 'alt' => '', 'active' => true];
     }
-    public function config($tv, string $context): array
+    public function config($tv, string $context, $resource=null): array
     {
         $props = $tv->get('input_properties');
         if (is_string($props)) { $props = @unserialize($props, ['allowed_classes' => false]); }
         $props = is_array($props) ? $props : [];
-        $source = !empty($props['mediaSource']) ? $this->modx->getObject(\MultiPic\Compat::name($this->modx,'sources.modMediaSource'), (int)$props['mediaSource']) : $tv->getSource($context);
+        $source = $tv->getSource($context);
         if (!$source) { throw new \RuntimeException('Не выбран медиаисточник TV'); }
         $source->initialize();
         $sourceProperties=$source->getPropertyList();
@@ -222,14 +228,37 @@ final class Service
         if (stripos($class, 'FileMediaSource') === false) { throw new \RuntimeException('В alpha поддержан только файловый медиаисточник'); }
         $base = realpath($source->getBasePath());
         if (!$base || !is_dir($base)) { throw new \RuntimeException('Не найдена папка источника'); }
+        $vars=[
+            '{id}' => $resource && $resource->get('id') ? (string)(int)$resource->get('id') : 'new',
+            '{parent}' => (string)($resource ? (int)$resource->get('parent') : 0),
+            '{context}' => $context,
+            '{alias}' => self::slug((string)($resource ? $resource->get('alias') : ''),'new'),
+            '{tv}' => self::slug((string)$tv->get('name'),''),
+        ];
+        $folder=trim($props['folder'] ?? '') ?: $this->modx->getOption('multipic.folder',null,'multipic/');
+        // Gallery storage already appends the resource ID and promotes new resources on save.
+        if ($tv->get('type')==='multipic') $folder=preg_replace('~/\{id\}/?$~D','',$folder);
+        $folder=Gallery::folder(strtr($folder,$vars));
+        $autoFolder=(string)($props['autoFolder'] ?? '0')==='1';
+        if ($autoFolder && $tv->get('type')==='multipic') $folder.='img/';
+        $pattern=strtr(trim($props['filename'] ?? ''),$vars);
+        if (preg_match('~[{}]~',str_replace('{name}','',$pattern)) || preg_match('~[./\\\\]~',$pattern))
+            throw new \InvalidArgumentException('Проверь шаблон имени файла. Укажи имя без пути и расширения.');
         return ['source' => (int)$source->get('id'), 'base' => rtrim($base, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR,
+            'relativePath' => (string)($props['relativePath'] ?? '0') === '1',
             'base_url' => rtrim($source->getBaseUrl(), '/') . '/',
+            'upload_types' => (string)$this->modx->getOption('upload_files',null,''),
             'allowed_types' => (string)$source->getOption('allowedFileTypes',$sourceProperties,''),
-            'folder' => Gallery::folder(!empty($props['folder']) ? $props['folder'] : $this->modx->getOption('multipic.folder', null, 'multipic/')),
+            'thumbFit' => ($props['thumbFit'] ?? '') === 'contain' ? 'contain' : 'cover',
+            'folder' => $folder,
+            'autoFolder' => $autoFolder,
+            'allowJs' => $tv->get('type')==='multipicsingle' && (string)($props['allowJs'] ?? '0')==='1',
+            'allowCss' => $tv->get('type')==='multipicsingle' && (string)($props['allowCss'] ?? '0')==='1',
+            'filename' => $pattern,
+            'tv_types' => trim($props['extensions'] ?? ''),
             'max' => max(1, min(1000, (int)(!empty($props['maxFiles']) ? $props['maxFiles'] : $this->modx->getOption('multipic.max_files', null, 30)))),
-            'edge' => max(0, (int)$this->modx->getOption('multipic.max_edge', null, 2560)),
-            'quality' => max(1, min(100, (int)$this->modx->getOption('multipic.quality', null, 95))),
-            'max_bytes' => (int)$this->modx->getOption('multipic.max_bytes', null, 20971520)];
+            'edge' => 2000, 'quality' => 90,
+            'max_bytes' => (int)$this->modx->getOption('upload_maxsize',null,1048576)];
     }
     public function safeDirectory(string $base, string $relative): string
     {
@@ -252,19 +281,14 @@ final class Service
         $types = ['image/jpeg' => ['jpg','imagecreatefromjpeg','imagejpeg'], 'image/png' => ['png','imagecreatefrompng','imagepng'], 'image/webp' => ['webp','imagecreatefromwebp','imagewebp']];
         if (!isset($types[$mime])) { throw new \RuntimeException('Допустимы JPG, PNG и WebP'); }
         [$ext, $read, $write] = $types[$mime];
-        $allowed=array_filter(array_map('strtolower',preg_split('/[\s,]+/',(string)($cfg['allowed_types'] ?? ''))));
-        if($allowed && !in_array($ext,$allowed,true) && !($ext==='jpg' && in_array('jpeg',$allowed,true)))throw new \RuntimeException('Этот формат запрещён настройками источника файлов');
-        if ($ext==='jpg' && !function_exists('exif_read_data')) { throw new \RuntimeException('Для JPEG требуется PHP EXIF'); }
-        if (!function_exists($read) || !function_exists($write)) { throw new \RuntimeException('Формат не поддерживается библиотекой GD'); }
-        $info = @getimagesize($input);
-        if (!$info || $info[0]<1 || $info[1]<1) { throw new \RuntimeException('Не удалось прочитать размеры изображения'); }
-        // GD cannot preserve animation: reject rather than silently flatten it.
-        $bytes = file_get_contents($input);
-        if (($ext === 'png' && strpos($bytes, 'acTL') !== false) || ($ext === 'webp' && strpos($bytes, 'ANIM') !== false)) { throw new \RuntimeException('Анимация пока не поддерживается'); }
-        unset($bytes);
+        self::checkPhotoType($ext,$cfg);
+        $given=strtolower(pathinfo($name,PATHINFO_EXTENSION));
+        if (($given==='jpeg'?'jpg':$given)!==$ext || !in_array($given,SingleFile::extensions($cfg),true))
+            throw new \RuntimeException('Расширение запрещено или не соответствует содержимому');
         $hash = hash_file('sha256', $input);
         $bucket = hash('sha256', $cfg['source'] . ':' . $cfg['base'] . ':' . $cfg['folder']);
         $profile = hash('sha256', json_encode([$cfg['edge'], $cfg['quality'], 'gd-v1-exif-strip']));
+        if (!empty($cfg['filename'])) $profile=hash('sha256',$profile.self::stem($name,$fallback,$cfg));
         $lookup=function() use ($bucket,$hash,$profile,$token) {
             $existing=$this->query("SELECT * FROM {$this->prefix}files WHERE bucket=? AND original_hash=? AND profile=?",[$bucket,$hash,$profile])->fetch(\PDO::FETCH_ASSOC);
             if(!$existing)return null;
@@ -273,17 +297,8 @@ final class Service
         };
         $existing=$this->locked($lookup);
         if($existing)return $existing;
-        $orientation=1;
-        if($ext==='jpg'){$exif=@exif_read_data($input);$orientation=(int)($exif['Orientation'] ?? 1);unset($exif);}
-        $limit=ImageMemory::limit((string)ini_get('memory_limit'));
-        // An unlimited PHP worker still must not allocate unbounded GD buffers.
-        if($limit<=0)$limit=256*1048576;
-        $estimate=ImageMemory::estimate($info[0],$info[1],$cfg['edge'],in_array($orientation,[3,5,6,7,8],true));
-        if($estimate>=PHP_INT_MAX-memory_get_usage(true))throw new \RuntimeException('Изображение требует слишком много памяти для обработки',1001);
-        $needed=memory_get_usage(true)+$estimate;
-        if($limit>0 && $needed>$limit)throw new \RuntimeException('Недостаточно памяти PHP для обработки. Лимит '.(int)ceil($limit/1048576).' МБ; требуется примерно '.(int)ceil($needed/1048576).' МБ. Загрузите изображение меньшего размера.',1001);
         $id=bin2hex(random_bytes(16));$resource=max(0,$resource);$sub=$resource>0?$resource.'/':'_incoming/';
-        $filename=$this->slug($name,$fallback).'-'.$id.'.'.$ext;
+        $filename=self::stem($name,$fallback,$cfg).'-'.$id.'.'.$ext;
         $path=$this->safeDirectory($cfg['base'],$cfg['folder'].$sub).$filename;
         $thumbPath=$this->cachePath(['id'=>$id,'path'=>$path,'owner_resource'=>$resource]);
         $intent=['id'=>$id,'path'=>$path,'thumb'=>$thumbPath,'layout'=>2,'owner_resource'=>$resource];
@@ -295,15 +310,7 @@ final class Service
         $image=null;$main=null;$thumb=null;$registered=false;
         try {
             // GD work and filesystem writes do not hold the shared storage lock.
-            $image=@$read($input);
-            if(!$image)throw new \RuntimeException('Не удалось прочитать изображение');
-            if($ext==='jpg') {
-                $o=$orientation;
-                if(in_array($o,[2,4,5,7],true))imageflip($image,in_array($o,[2,5,7],true)?IMG_FLIP_HORIZONTAL:IMG_FLIP_VERTICAL);
-                $angle=[3=>180,5=>90,6=>-90,7=>-90,8=>90][$o] ?? 0;
-                if($angle){$rotated=imagerotate($image,$angle,0);if(!$rotated)throw new \RuntimeException('Не удалось повернуть изображение');imagedestroy($image);$image=$rotated;unset($rotated);}
-            }
-            $main=$this->resize($image,$cfg['edge']);imagedestroy($image);$image=null;
+            $main=$this->readScaled($input,$ext,$cfg);
             foreach([[$main,$path]] as $pair) {
                 $quality=$ext==='png'?6:($pair[1]===$thumbPath?min(85,$cfg['quality']):$cfg['quality']);
                 if(!$write($pair[0],$pair[1],$quality))throw new \RuntimeException('Не удалось записать изображение');
@@ -335,6 +342,53 @@ final class Service
             }
         }
     }
+    private static function checkPhotoType(string $ext,array $cfg): void
+    {
+        $allowed=SingleFile::extensions($cfg);
+        if (!array_intersect(in_array($ext,['jpg','jpeg'],true)?['jpg','jpeg']:[$ext],$allowed))
+            throw new \RuntimeException('Этот формат запрещён для поля или источника файлов');
+    }
+
+    public static function stem(string $name,string $fallback,array $cfg): string
+    {
+        if (empty($cfg['filename'])) return self::slug($name,$fallback);
+        return self::slug(str_replace('{name}',self::slug($name,''),$cfg['filename']),'');
+    }
+
+    public function readScaled(string $input,string $ext,array $cfg)
+    {
+        $format=$ext==='jpg'?'jpeg':$ext;
+        $read='imagecreatefrom'.$format;
+        $write='image'.$format;
+        if ($ext==='jpg' && !function_exists('exif_read_data')) { throw new \RuntimeException('Для JPEG требуется PHP EXIF'); }
+        if (!function_exists($read) || !function_exists($write)) { throw new \RuntimeException('Формат не поддерживается библиотекой GD'); }
+        $info = @getimagesize($input);
+        if (!$info || $info[0]<1 || $info[1]<1) { throw new \RuntimeException('Не удалось прочитать размеры изображения'); }
+        // GD cannot preserve animation: reject rather than silently flatten it.
+        $bytes = $ext==='jpg' ? '' : file_get_contents($input);
+        if (($ext === 'png' && strpos($bytes, 'acTL') !== false) || ($ext === 'webp' && strpos($bytes, 'ANIM') !== false)) { throw new \RuntimeException('Анимация пока не поддерживается'); }
+        unset($bytes);
+        $orientation=1;
+        if($ext==='jpg'){$exif=@exif_read_data($input);$orientation=(int)($exif['Orientation'] ?? 1);unset($exif);}
+        $limit=ImageMemory::limit((string)ini_get('memory_limit'));
+        // An unlimited PHP worker still must not allocate unbounded GD buffers.
+        if($limit<=0)$limit=256*1048576;
+        $estimate=ImageMemory::estimate($info[0],$info[1],$cfg['edge'],in_array($orientation,[3,5,6,7,8],true));
+        if($estimate>=PHP_INT_MAX-memory_get_usage(true))throw new \RuntimeException('Изображение требует слишком много памяти для обработки',1001);
+        $needed=memory_get_usage(true)+$estimate;
+        if($limit>0 && $needed>$limit)throw new \RuntimeException('Недостаточно памяти PHP для обработки. Лимит '.(int)ceil($limit/1048576).' МБ; требуется примерно '.(int)ceil($needed/1048576).' МБ. Загрузите изображение меньшего размера.',1001);
+        $image=@$read($input);
+        if(!$image)throw new \RuntimeException('Не удалось прочитать изображение');
+        if($ext==='jpg') {
+            $o=$orientation;
+            if(in_array($o,[2,4,5,7],true))imageflip($image,in_array($o,[2,5,7],true)?IMG_FLIP_HORIZONTAL:IMG_FLIP_VERTICAL);
+            $angle=[3=>180,5=>90,6=>-90,7=>-90,8=>90][$o] ?? 0;
+            if($angle){$rotated=imagerotate($image,$angle,0);if(!$rotated)throw new \RuntimeException('Не удалось повернуть изображение');imagedestroy($image);$image=$rotated;unset($rotated);}
+        }
+        $main=$this->resize($image,$cfg['edge']);imagedestroy($image);$image=null;
+        return $main;
+    }
+
     private function resize($image, int $edge)
     {
         $w=imagesx($image); $h=imagesy($image); $scale=$edge > 0 ? min(1,$edge/max($w,$h)) : 1;
@@ -343,10 +397,12 @@ final class Service
         imagecopyresampled($out,$image,0,0,0,0,imagesx($out),imagesy($out),$w,$h);
         return $out;
     }
-    private function slug(string $name,string $fallback): string
+    public static function slug(string $name,string $fallback): string
     {
-        $name=pathinfo(basename($name),PATHINFO_FILENAME);
-        if (preg_match('/^(?:\d+|IMG[_-]?\d+|DSC[_-]?\d+)$/i',$name)) { $name=$fallback; }
+        // basename/pathinfo may strip initial Cyrillic characters in the C locale.
+        $name=preg_replace('~^.*/~s','',str_replace('\\','/',$name));
+        $name=preg_replace('/\.[^.]*$/D','',$name);
+        if ($fallback!=='' && preg_match('/^(?:\d+|IMG[_-]?\d+|DSC[_-]?\d+)$/i',$name)) { $name=$fallback; }
         $ru=preg_split('//u','абвгдеёжзийклмнопрстуфхцчшщъыьэюя',-1,PREG_SPLIT_NO_EMPTY);
         $en=['a','b','v','g','d','e','yo','zh','z','i','y','k','l','m','n','o','p','r','s','t','u','f','kh','ts','ch','sh','sch','','y','','e','yu','ya'];
         $upper=preg_split('//u','АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ',-1,PREG_SPLIT_NO_EMPTY);
@@ -359,21 +415,39 @@ final class Service
     {
         $this->locked(function () use ($resource) {
             $refs=[];
+            $modern=Compat::modern($this->modx);
             $table=$this->modx->getTableName(\MultiPic\Compat::name($this->modx,'modTemplateVarResource'));
             $q=$this->query("SELECT tmplvarid,value FROM {$table} WHERE contentid=?",[$resource]);
             foreach ($q->fetchAll(\PDO::FETCH_ASSOC) as $tv) {
                 foreach (Gallery::collect($tv['value']) as $g) {
                     foreach ($g['items'] as $item) {
                         $id=$item['file'] ?? '';
-                        if (!preg_match('/^[a-f0-9]{32}$/D',$id) || !$this->file($id)) { throw new \RuntimeException('В галерее неизвестный файл'); }
+                        if (!is_string($id) || !preg_match('/^[a-f0-9]{32}$/D',$id) || (!$modern && !$this->file($id))) { throw new \RuntimeException('В галерее неизвестный файл'); }
                         $refs[(int)$tv['tmplvarid']][$id]=true;
                     }
+                }
+            }
+            // Validate every distinct ID under the storage lock before removing old references.
+            if ($modern && $refs) {
+                $unique=[];
+                foreach ($refs as $ids) $unique+=$ids;
+                foreach (array_chunk(array_keys($unique),200) as $batch) {
+                    $in=implode(',',array_fill(0,count($batch),'?'));
+                    $count=$this->query("SELECT COUNT(*) FROM {$this->prefix}files WHERE id IN ($in)",$batch)->fetchColumn();
+                    if ((int)$count!==count($batch)) throw new \RuntimeException('В галерее неизвестный файл');
                 }
             }
             $this->db->beginTransaction();
             try {
                 $this->query("DELETE FROM {$this->prefix}refs WHERE resource=?",[$resource]);
-                foreach ($refs as $tv=>$ids) { foreach ($ids as $id=>$_) { $this->query("INSERT INTO {$this->prefix}refs(resource,tv,file) VALUES(?,?,?)",[$resource,$tv,$id]); } }
+                foreach ($refs as $tv=>$ids) {
+                    foreach (array_chunk(array_keys($ids),$modern ? 200 : 1) as $batch) {
+                        $values=implode(',',array_fill(0,count($batch),'(?,?,?)'));
+                        $args=[];
+                        foreach ($batch as $id) array_push($args,$resource,$tv,$id);
+                        $this->query("INSERT INTO {$this->prefix}refs(resource,tv,file) VALUES ".$values,$args);
+                    }
+                }
                 $this->db->commit();
             } catch (\Throwable $e) { $this->db->rollBack(); throw $e; }
         });
@@ -419,8 +493,9 @@ final class Service
             foreach(Gallery::collect($value) as $g) {
                 $tv=$this->modx->getObject(\MultiPic\Compat::name($this->modx,'modTemplateVar'),(int)($g['tv'] ?? 0));
                 if(!$tv || $tv->get('type')!=='multipic' || !$tv->checkResourceGroupAccess()) { throw new \RuntimeException('Недоступное TV MultiPic'); }
-                $context=$resource ? $this->modx->getObject(\MultiPic\Compat::name($this->modx,'modResource'),$resource)->get('context_key') : ($post['context_key'] ?? 'web');
-                $cfg=$this->config($tv,$context);
+                $doc=$resource ? $this->modx->getObject(\MultiPic\Compat::name($this->modx,'modResource'),$resource) : null;
+                $context=$doc ? $doc->get('context_key') : ($post['context_key'] ?? 'web');
+                $cfg=$this->config($tv,$context,$doc);
                 if(count($g['items'])>$cfg['max'])throw new \RuntimeException('Превышен максимум изображений MultiPic');
                 $seen=[];
                 foreach($g['items'] as $item) {
@@ -459,6 +534,37 @@ final class Service
         }
         return ['checked'=>$checked,'issues'=>$issues,'next_after'=>$checked===$limit?$last:null];
     }
+    /**
+     * Constructor compositions and presets live outside TV values. Match IDs
+     * even inside escaped MIGX JSON. This protects files without granting
+     * editor access based on untrusted strings.
+     */
+    private function embeddedFiles(): array
+    {
+        if (!Compat::modern($this->modx)) return [];
+        $ids=[];
+        $collect=static function(string $json) use (&$ids) {
+            preg_match_all('/(?<![a-f0-9])[a-f0-9]{32}(?![a-f0-9])/', $json, $matches);
+            foreach ($matches[0] as $id) $ids[$id]=true;
+        };
+        $table=$this->modx->getTableName(Compat::name($this->modx,'modResource'));
+        $cursor=0;
+        do {
+            $q=$this->query("SELECT id,properties FROM {$table} WHERE id>? AND properties LIKE ? ORDER BY id LIMIT 50",[$cursor,'%multipic%']);
+            $count=0;
+            while ($row=$q->fetch(\PDO::FETCH_ASSOC)) {
+                $cursor=(int)$row['id'];
+                $collect($row['properties']);
+                $count++;
+            }
+        } while ($count===50);
+        $catalog=$this->modx->getOption('table_prefix').'jrconstructor_catalog';
+        if ($this->query('SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=?',[$catalog])->fetchColumn()) {
+            $q=$this->query("SELECT payload FROM `{$catalog}` WHERE payload LIKE ?",['%multipic%']);
+            while ($row=$q->fetch(\PDO::FETCH_ASSOC)) $collect($row['payload']);
+        }
+        return $ids;
+    }
     public function cleanup(int $limit=100): array
     {
         $limit=max(1,min(1000,$limit));
@@ -476,8 +582,19 @@ final class Service
                     } else $failed++;
                 }catch(\Throwable $e){$failed++;$this->log('cleanup_pending',['file'=>$row['id'],'error'=>get_class($e),'reason'=>$e->getMessage()]);}
             }
-            $q=$this->query("SELECT f.* FROM {$this->prefix}files f WHERE NOT EXISTS (SELECT 1 FROM {$this->prefix}refs r WHERE r.file=f.id) AND NOT EXISTS (SELECT 1 FROM {$this->prefix}leases l WHERE l.file=f.id) AND NOT EXISTS (SELECT 1 FROM {$this->prefix}moves m WHERE m.file=f.id AND m.state='planned') ORDER BY f.id LIMIT ".$limit);
-            $candidates=[];while($row=$q->fetch(\PDO::FETCH_ASSOC))$candidates[$row['id']]=$row;
+            // Skip protected batches without starving later unreferenced files.
+            $cursor=''; $candidates=[]; $embedded=null;
+            do {
+                $q=$this->query("SELECT f.* FROM {$this->prefix}files f WHERE f.id>? AND NOT EXISTS (SELECT 1 FROM {$this->prefix}refs r WHERE r.file=f.id) AND NOT EXISTS (SELECT 1 FROM {$this->prefix}leases l WHERE l.file=f.id) AND NOT EXISTS (SELECT 1 FROM {$this->prefix}moves m WHERE m.file=f.id AND m.state='planned') ORDER BY f.id LIMIT ".$limit,[$cursor]);
+                $count=0;
+                while ($row=$q->fetch(\PDO::FETCH_ASSOC)) {
+                    $count++;
+                    $cursor=$row['id'];
+                    if ($embedded===null) $embedded=$this->embeddedFiles();
+                    if (!isset($embedded[$cursor])) $candidates[$cursor]=$row;
+                    if (count($candidates)===$limit) break;
+                }
+            } while ($count===$limit && count($candidates)<$limit);
             if(!$candidates)return ['removed'=>0,'failed'=>$failed,'pending_removed'=>$pendingRemoved];
             // Conservative rescan is retained, but only candidate references are repaired.
             // No fetchAll of all TVs, no per-item registry lookup and no full DELETE refs.

@@ -8,10 +8,16 @@ if (in_array($event, ['OnTVInputRenderList','OnTVInputPropertiesList'], true)) {
     return;
 }
 if($event==='OnDocFormPrerender') {
+    if($modx->getCount(\MultiPic\Compat::name($modx,'modTemplateVar'),['type'=>'multipicsingle'])) {
+        $assets=$modx->getOption('assets_url').'components/multipic/';
+        $modx->regClientCSS($assets.'css/single.css?v=044');
+        $modx->regClientStartupScript($assets.'js/multipic.js?v=044');
+        $modx->regClientStartupScript($assets.'js/single.js?v=044');
+    }
     if($modx->getCount(\MultiPic\Compat::name($modx,'modTemplateVar'),['type'=>'multipic'])) {
         $assets=$modx->getOption('assets_url').'components/multipic/';
-        $modx->regClientCSS($assets.'css/multipic.css?multipic=030');
-        $modx->regClientStartupScript($assets.'js/multipic.js?multipic=030');
+        $modx->regClientCSS($assets.'css/multipic.css?multipic=044');
+        $modx->regClientStartupScript($assets.'js/multipic.js?v=044');
     }
     return;
 }
@@ -20,7 +26,13 @@ try {
     $service = isset($modx->multipicService) ? $modx->multipicService : ($modx->multipicService = new \MultiPic\Service($modx));
     if(in_array($event,['OnBeforeDocFormSave','OnDocFormSave'],true)) {
         $rid=(int)$resource->get('id');
-        $relevant=strpos(json_encode($_POST),'multipic')!==false || $service->query('SELECT 1 FROM '.$modx->getOption('table_prefix').'multipic_refs WHERE resource=? LIMIT 1',[$rid])->fetchColumn();
+        $relevant=isset($_POST['multipic_tokens']);
+        foreach ($_POST as $key=>$value) {
+            if ($relevant) break;
+            if (preg_match('/^tv[0-9]+$/D',(string)$key) && is_string($value)
+                && preg_match('/^\s*[\[{]/',$value) && strpos($value,'multipic')!==false) $relevant=true;
+        }
+        $relevant=$relevant || $service->query('SELECT 1 FROM '.$modx->getOption('table_prefix').'multipic_refs WHERE resource=? LIMIT 1',[$rid])->fetchColumn();
         if(!$relevant)return;
     }
     if ($event === 'OnBeforeDocFormSave') {

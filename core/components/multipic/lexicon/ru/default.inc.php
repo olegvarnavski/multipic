@@ -13,3 +13,4 @@ $_lang['setting_multipic.max_bytes']='Максимальный размер ис
 $_lang['setting_multipic.max_bytes_desc']='Ограничение одного загружаемого файла до обработки. 20971520 байт = 20 МБ. Также действуют ограничения загрузки PHP.';
 $_lang['setting_multipic.chunks_path']='Базовая папка файловых чанков';
 $_lang['setting_multipic.chunks_path_desc']='Разрешённая папка шаблонов для @FILE. Поддерживается {core_path}. Обычные и статические чанки из админки можно вызывать по имени.';
+$_lang['multipicsingle']='MultiPic — одиночное изображение или файл';

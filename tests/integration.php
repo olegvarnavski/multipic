@@ -9,7 +9,7 @@ if(!$modx->user || !$modx->user->get('sudo'))throw new RuntimeException('CI admi
 function expect($condition,$message){if(!$condition)throw new RuntimeException($message);echo 'PASS: '.$message.PHP_EOL;}
 function coreClass($name){global $modx;if(!($modx instanceof \MODX\Revolution\modX))return $name;if(strpos($name,'sources.')===0)return 'MODX\\Revolution\\Sources\\'.substr($name,8);return 'MODX\\Revolution\\'.$name;}
 function processor($action,$params=[]){global $modx;$r=$modx->runProcessor($action,$params);if($r->isError())throw new RuntimeException($action.': '.json_encode($r->getResponse()));return $r->getObject();}
-$package='multipic-0.3.0-alpha';
+$package='multipic-0.4.5-alpha';
 copy(__DIR__.'/../dist/'.$package.'.transport.zip',MODX_CORE_PATH.'packages/'.$package.'.transport.zip');
 $scanAction=class_exists('MODX\\Revolution\\modX')?'workspace/packages/scanLocal':'workspace/packages/scanlocal';
 processor($scanAction);processor('workspace/packages/install',['signature'=>$package]);
@@ -101,7 +101,18 @@ $path=$service->file($item['file'])['path'];
 $g['items']=[];$resource->setTVValue($tv->get('name'),json_encode($g));$service->syncResource((int)$resource->get('id'));
 $service->query('DELETE FROM '.$modx->getOption('table_prefix').'multipic_leases WHERE token=?',[$token]);
 $service->cleanup();expect(is_file($path),'copy retains shared physical file');
-$copyResource=$modx->getObject(coreClass('modResource'),$copyId);$copyResource->setTVValue($tv->get('name'),json_encode($g));$service->syncResource($copyId);$service->cleanup();
+$copyResource=$modx->getObject(coreClass('modResource'),$copyId);$copyResource->setTVValue($tv->get('name'),json_encode($g));$service->syncResource($copyId);
+if (MultiPic\Compat::modern($modx)) {
+    $oldProps=$copyResource->getProperties('jrconstructor');
+    $nested=json_encode([['gallery'=>json_encode(['type'=>'multipic','version'=>1,'items'=>[$item]])]]);
+    $copyResource->setProperties(['instances'=>[['values'=>['items'=>$nested]]]],'jrconstructor',false);
+    expect($copyResource->save(),'saved nested gallery in resource properties');
+    $service->cleanup(1);
+    expect(is_file($path),'cleanup retains a nested JRConstructor gallery without TV references');
+    $copyResource->setProperties($oldProps,'jrconstructor',false);
+    expect($copyResource->save(),'cleared nested gallery');
+}
+$service->cleanup();
 expect(!is_file($path),'last reference removal deletes main file');
 $staleId=str_repeat('b',32);$part='bb/bb/stale-'.$staleId.'.png';
 $stalePath=$service->safeDirectory($cfg['base'],$cfg['folder'].'files/bb/bb/').'stale-'.$staleId.'.png';
